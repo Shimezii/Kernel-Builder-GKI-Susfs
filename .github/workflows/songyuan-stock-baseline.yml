@@ -1,0 +1,108 @@
+name: Songyuan stock GKI baseline
+on:
+  push:
+    branches: ['codex/songyuan-stock-gki-baseline']
+    paths: ['.github/workflows/songyuan-stock-baseline.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      MANIFEST_BRANCH: common-android16-6.12-2026-03
+      STOCK_COMMIT: 0a1dc0413ec7
+      EXPECTED_VERSION: 6.12.69
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl python3 repo bc bison flex libssl-dev libelf-dev zstd
+          df -h
+      - name: Resolve stock commit from AOSP before syncing
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/report"
+          curl --fail --silent --show-error --retry 3 "https://android.googlesource.com/kernel/common/+/${STOCK_COMMIT}?format=JSON" | sed '1d' > report/stock-commit.json
+          python3 - <<'PY'
+          import json, os
+          data=json.load(open('report/stock-commit.json'))
+          sha=data['commit']
+          assert sha.startswith(os.environ['STOCK_COMMIT']), sha
+          with open(os.environ['GITHUB_ENV'],'a') as f:
+              f.write('STOCK_FULL_SHA='+sha+'\n')
+          print(sha)
+          PY
+      - name: Sync official Android kernel manifest
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/ack"
+          cd "$GITHUB_WORKSPACE/ack"
+          repo init -u https://android.googlesource.com/kernel/manifest -b "$MANIFEST_BRANCH" --no-use-superproject
+          repo sync -c --no-tags --no-clone-bundle --no-use-superproject -j4
+          git -C common fetch origin "$STOCK_FULL_SHA"
+          git -C common checkout --detach "$STOCK_FULL_SHA"
+          test "$(git -C common rev-parse HEAD)" = "$STOCK_FULL_SHA"
+          repo manifest -r > "$GITHUB_WORKSPACE/report/manifest.xml"
+          version="$(awk '/^VERSION = /{a=$3}/^PATCHLEVEL = /{b=$3}/^SUBLEVEL = /{c=$3}END{print a"."b"."c}' common/Makefile)"
+          test "$version" = "$EXPECTED_VERSION"
+          git -C common show -s --format=fuller HEAD | tee "$GITHUB_WORKSPACE/report/source.txt"
+      - name: Build unmodified ACK and ABI
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/ack"
+          tools/bazel run //common:kernel_aarch64_abi_dist -- --destdir="$GITHUB_WORKSPACE/dist"
+      - name: Check resulting kernel configuration
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          test -s dist/Image
+          test -s dist/abi.stg
+          ack/common/scripts/extract-ikconfig dist/Image > report/built.config
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          expected={
+            'CONFIG_ARM64_4K_PAGES':'y','CONFIG_KASAN':'y','CONFIG_KASAN_HW_TAGS':'y',
+            'CONFIG_KASAN_VMALLOC':'y','CONFIG_LTO_NONE':'y','CONFIG_CFI_CLANG':'y',
+            'CONFIG_CFI_ICALL_NORMALIZE_INTEGERS':'y','CONFIG_MODVERSIONS':'y',
+            'CONFIG_ASM_MODVERSIONS':'y','CONFIG_TRIM_UNUSED_KSYMS':'y',
+            'CONFIG_MODULE_SIG':'y','CONFIG_MODULE_SIG_PROTECT':'y',
+            'CONFIG_MODULE_SIG_PROTECT_LIST':'"protected_module_names_list"',
+            'CONFIG_SHADOW_CALL_STACK':'y','CONFIG_ANDROID_KABI_RESERVE':'y',
+            'CONFIG_SYSVIPC':'n','CONFIG_CFG80211':'n','CONFIG_MAC80211':'n',
+            'CONFIG_RUST':'y','CONFIG_RUSTC_VERSION':'108200','CONFIG_CLANG_VERSION':'190001',
+            'CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE':'y','CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX':'1024'
+          }
+          config={}
+          for line in Path('report/built.config').read_text().splitlines():
+              if line.startswith('CONFIG_') and '=' in line:
+                  key,value=line.split('=',1); config[key]=value
+              elif (m:=re.fullmatch(r'# (CONFIG_\w+) is not set',line)):
+                  config[m.group(1)]='n'
+          failures=[f'{k}: expected {v}, got {config.get(k,"missing")}' for k,v in expected.items() if config.get(k)!=v]
+          Path('report/config-check.txt').write_text('\n'.join(failures) if failures else 'Selected stock configuration checks passed. Full stock comparison still required.\n')
+          print(Path('report/config-check.txt').read_text())
+          if failures: raise SystemExit(1)
+          PY
+          strings dist/Image | grep -m1 '^Linux version ' > report/kernel-version.txt
+          cat report/kernel-version.txt
+          grep -E '6\.12\.69-android16-6-.*-4k' report/kernel-version.txt
+          sha256sum dist/Image dist/abi.stg > report/SHA256SUMS
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: songyuan-baseline-report
+          path: report/
+      - name: Upload baseline candidate (not flash-validated)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: songyuan-stock-baseline-unvalidated
+          path: |
+            dist/Image
+            dist/abi.stg
+            dist/Module.symvers
+            report/
