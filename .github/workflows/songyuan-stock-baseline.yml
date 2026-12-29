@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 180
     env:
       MANIFEST_BRANCH: common-android16-6.12-2026-03
-      STOCK_COMMIT: 0a1dc0413ec7
+      STOCK_COMMIT: 0a1dc0413ec7f42ad5924505ca2a519900ccf770
       EXPECTED_VERSION: 6.12.69
     steps:
       - name: Install build dependencies
@@ -40,19 +40,38 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/ack"
           cd "$GITHUB_WORKSPACE/ack"
           repo init -u https://android.googlesource.com/kernel/manifest -b "$MANIFEST_BRANCH" --no-use-superproject
-          repo sync -c --no-tags --no-clone-bundle --no-use-superproject -j4
-          git -C common fetch origin "$STOCK_FULL_SHA"
+          # repo names the manifest remote aosp, not origin. Reuse the object if synced.
+          for attempt in 1 2 3; do
+            if repo sync -c --no-tags --no-clone-bundle --no-use-superproject -j4; then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 15))
+          done
+          git -C common remote -v | tee "$GITHUB_WORKSPACE/report/common-remotes.txt"
+          if ! git -C common cat-file -e "$STOCK_FULL_SHA^{commit}"; then
+            git -C common fetch --no-tags https://android.googlesource.com/kernel/common "$STOCK_FULL_SHA"
+          fi
+          git -C common cat-file -e "$STOCK_FULL_SHA^{commit}"
           git -C common checkout --detach "$STOCK_FULL_SHA"
           test "$(git -C common rev-parse HEAD)" = "$STOCK_FULL_SHA"
           repo manifest -r > "$GITHUB_WORKSPACE/report/manifest.xml"
           version="$(awk '/^VERSION = /{a=$3}/^PATCHLEVEL = /{b=$3}/^SUBLEVEL = /{c=$3}END{print a"."b"."c}' common/Makefile)"
+          printf "Source kernel version: %s\n" "$version"
           test "$version" = "$EXPECTED_VERSION"
           git -C common show -s --format=fuller HEAD | tee "$GITHUB_WORKSPACE/report/source.txt"
-      - name: Build unmodified ACK and ABI
+      - name: Build unmodified ACK (standard GKI target)
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/ack"
-          tools/bazel run //common:kernel_aarch64_abi_dist -- --destdir="$GITHUB_WORKSPACE/dist"
+          df -h
+          tools/bazel run --jobs=4 //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist" 2>&1 | tee "$GITHUB_WORKSPACE/report/build.log"
+          test -s "$GITHUB_WORKSPACE/dist/Image"
+      - name: Generate ABI representation separately
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/ack"
+          tools/bazel run --jobs=4 //common:kernel_aarch64_abi_dist -- --destdir="$GITHUB_WORKSPACE/abi-dist" 2>&1 | tee "$GITHUB_WORKSPACE/report/abi-build.log"
+          test -s "$GITHUB_WORKSPACE/abi-dist/abi.stg"
+          cp "$GITHUB_WORKSPACE/abi-dist/abi.stg" "$GITHUB_WORKSPACE/dist/abi.stg"
       - name: Check resulting kernel configuration
         run: |
           set -euo pipefail
@@ -81,12 +100,13 @@ jobs:
                   key,value=line.split('=',1); config[key]=value
               elif (m:=re.fullmatch(r'# (CONFIG_\w+) is not set',line)):
                   config[m.group(1)]='n'
-          failures=[f'{k}: expected {v}, got {config.get(k,"missing")}' for k,v in expected.items() if config.get(k)!=v]
+          failures=[f'{k}: expected {v}, got {config.get(k,"missing")}' for k,v in expected.items() if config.get(k, "n" if v=="n" else "missing")!=v]
           Path('report/config-check.txt').write_text('\n'.join(failures) if failures else 'Selected stock configuration checks passed. Full stock comparison still required.\n')
           print(Path('report/config-check.txt').read_text())
           if failures: raise SystemExit(1)
           PY
-          strings dist/Image | grep -m1 '^Linux version ' > report/kernel-version.txt
+          strings dist/Image | awk '/^Linux version / && !found {print; found=1}' > report/kernel-version.txt
+          test -s report/kernel-version.txt
           cat report/kernel-version.txt
           grep -E '6\.12\.69-android16-6-.*-4k' report/kernel-version.txt
           sha256sum dist/Image dist/abi.stg > report/SHA256SUMS
@@ -96,6 +116,7 @@ jobs:
         with:
           name: songyuan-baseline-report
           path: report/
+          if-no-files-found: error
       - name: Upload baseline candidate (not flash-validated)
         if: success()
         uses: actions/upload-artifact@v4
