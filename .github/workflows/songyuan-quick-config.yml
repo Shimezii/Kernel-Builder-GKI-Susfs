@@ -1,0 +1,53 @@
+name: Songyuan quick stock config comparison
+on:
+  push:
+    branches: ['codex/songyuan-stock-gki-baseline']
+    paths: ['.github/workflows/songyuan-quick-config.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: songyuan-baseline-report
+          run-id: 52626408342
+          github-token: ${{ github.token }}
+          path: baseline
+      - name: Compare all published stock Kconfig entries
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          curl -fLsS --retry 2 --max-time 60 'https://xmfirmwareupdater.com/kernel-configs/a71de603e8b561ef8e40edf06e4331f58e27ea275c4b873b90f2af1868bc25b0.txt' -o stock.config
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          def parse(p):
+              d={}
+              for l in p.read_text().splitlines():
+                  if re.match(r'^CONFIG_\w+=',l):
+                      k,v=l.split('=',1);d[k]=v
+                  elif m:=re.fullmatch(r'# (CONFIG_\w+) is not set',l):
+                      d[m.group(1)]='n'
+              if len(d)<3000: raise ValueError(f'Invalid Kconfig ({len(d)}): {p}')
+              return d
+          stock=parse(Path('stock.config'))
+          p=list(Path('baseline').rglob('built.config'))
+          assert len(p)==1, p
+          candidate=parse(p[0])
+          diff=[f'{k}\t{stock.get(k,"ABSENT")}\t{candidate.get(k,"ABSENT")}' for k in sorted(stock.keys()|candidate.keys()) if stock.get(k)!=candidate.get(k)]
+          result=f'Stock entries: {len(stock)}; candidate entries: {len(candidate)}; differences: {len(diff)}\nCONFIG\tSTOCK\tCANDIDATE\n'+'\n'.join(diff)+'\n'
+          print(result)
+          Path('report/config-diff.tsv').write_text(result)
+          with open(__import__('os').environ['GITHUB_STEP_SUMMARY'],'a') as s:
+              s.write('### Published stock configuration comparison\n\n```text\n'+result+'```\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: songyuan-quick-config-report
+          path: report/
