@@ -1,0 +1,263 @@
+name: Songyuan GKI root-only candidate
+on:
+  push:
+    branches: ['codex/songyuan-stock-gki-baseline']
+    paths: ['.github/workflows/songyuan-root-candidate.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      MANIFEST_BRANCH: common-android16-6.12-2026-03
+      STOCK_COMMIT: 0a1dc0413ec7f42ad5924505ca2a519900ccf770
+      EXPECTED_VERSION: 6.12.69
+      KSU_TAG: v3.0.0
+      KSU_SHA: c60f21b9e00e35e898f8d21e0612465b76b9beec
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl python3 repo bc bison flex libssl-dev libelf-dev zstd
+          df -h
+      - name: Resolve stock commit from AOSP before syncing
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/report"
+          curl --fail --silent --show-error --retry 3 "https://android.googlesource.com/kernel/common/+/${STOCK_COMMIT}?format=JSON" | sed '1d' > report/stock-commit.json
+          python3 - <<'PY'
+          import json, os
+          data=json.load(open('report/stock-commit.json'))
+          sha=data['commit']
+          assert sha.startswith(os.environ['STOCK_COMMIT']), sha
+          with open(os.environ['GITHUB_ENV'],'a') as f:
+              f.write('STOCK_FULL_SHA='+sha+'\n')
+          print(sha)
+          PY
+      - name: Sync official Android kernel manifest
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/ack"
+          cd "$GITHUB_WORKSPACE/ack"
+          repo init -u https://android.googlesource.com/kernel/manifest -b "$MANIFEST_BRANCH" --no-use-superproject
+          # repo names the manifest remote aosp, not origin. Reuse the object if synced.
+          for attempt in 1 2 3; do
+            if repo sync -c --no-tags --no-clone-bundle --no-use-superproject -j4; then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 15))
+          done
+          git -C common remote -v | tee "$GITHUB_WORKSPACE/report/common-remotes.txt"
+          if ! git -C common cat-file -e "$STOCK_FULL_SHA^{commit}"; then
+            git -C common fetch --no-tags https://android.googlesource.com/kernel/common "$STOCK_FULL_SHA"
+          fi
+          git -C common cat-file -e "$STOCK_FULL_SHA^{commit}"
+          git -C common checkout --detach "$STOCK_FULL_SHA"
+          test "$(git -C common rev-parse HEAD)" = "$STOCK_FULL_SHA"
+          repo manifest -r > "$GITHUB_WORKSPACE/report/manifest.xml"
+          version="$(awk '/^VERSION = /{a=$3}/^PATCHLEVEL = /{b=$3}/^SUBLEVEL = /{c=$3}END{print a"."b"."c}' common/Makefile)"
+          printf "Source kernel version: %s\n" "$version"
+          test "$version" = "$EXPECTED_VERSION"
+          git -C common show -s --format=fuller HEAD | tee "$GITHUB_WORKSPACE/report/source.txt"
+      - name: Get validated baseline report and ABI
+        uses: actions/download-artifact@v4
+        with:
+          name: songyuan-stock-baseline-unvalidated
+          run-id: 52626408342
+          github-token: ${{ github.token }}
+          path: baseline-reference
+      - name: Integrate pinned upstream SukiSU root driver only
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/ack"
+          git clone --depth 1 --branch "$KSU_TAG" https://github.com/SukiSU-Nova/SukiSU-Nova.git "$RUNNER_TEMP/ksu"
+          test "$(git -C "$RUNNER_TEMP/ksu" rev-parse HEAD)" = "$KSU_SHA"
+          git -C "$RUNNER_TEMP/ksu" show --no-patch --format=fuller HEAD > "$GITHUB_WORKSPACE/report/ksu-source.txt"
+          test ! -e common/drivers/kernelsu
+          cp -a "$RUNNER_TEMP/ksu/kernel" common/drivers/kernelsu
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> common/drivers/Makefile
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('common/drivers/Kconfig')
+          t=p.read_text()
+          assert 'drivers/kernelsu/Kconfig' not in t
+          i=t.rfind('endmenu')
+          assert i>=0
+          p.write_text(t[:i]+'source "drivers/kernelsu/Kconfig"\n'+t[i:])
+          PY
+          git -C common diff -- drivers/Makefile drivers/Kconfig > "$GITHUB_WORKSPACE/report/ksu-integration.patch"
+          grep -q '^config KSU
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/ack"
+          df -h
+          tools/bazel run --jobs=4 //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist" 2>&1 | tee "$GITHUB_WORKSPACE/report/build.log"
+          test -s "$GITHUB_WORKSPACE/dist/Image"
+          find -L bazel-bin/common -type f -name Module.symvers -print > "$GITHUB_WORKSPACE/report/symvers-paths.txt" || true
+          head -n1 "$GITHUB_WORKSPACE/report/symvers-paths.txt" | while read -r f; do test -z "$f" || cp "$f" "$GITHUB_WORKSPACE/dist/Module.symvers"; done
+      - name: Generate ABI representation separately
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/ack"
+          tools/bazel run --jobs=4 //common:kernel_aarch64_abi_dist -- --destdir="$GITHUB_WORKSPACE/abi-dist" 2>&1 | tee "$GITHUB_WORKSPACE/report/abi-build.log"
+          test -s "$GITHUB_WORKSPACE/abi-dist/abi.stg"
+          cp "$GITHUB_WORKSPACE/abi-dist/abi.stg" "$GITHUB_WORKSPACE/dist/abi.stg"
+      - name: Check resulting kernel configuration
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          test -s dist/Image
+          test -s dist/abi.stg
+          ack/common/scripts/extract-ikconfig dist/Image > report/built.config
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          expected={
+            'CONFIG_ARM64_4K_PAGES':'y','CONFIG_KASAN':'y','CONFIG_KASAN_HW_TAGS':'y',
+            'CONFIG_KASAN_VMALLOC':'y','CONFIG_LTO_NONE':'y','CONFIG_CFI_CLANG':'y',
+            'CONFIG_CFI_ICALL_NORMALIZE_INTEGERS':'y','CONFIG_MODVERSIONS':'y',
+            'CONFIG_ASM_MODVERSIONS':'y','CONFIG_TRIM_UNUSED_KSYMS':'y',
+            'CONFIG_MODULE_SIG':'y','CONFIG_MODULE_SIG_PROTECT':'y',
+            'CONFIG_MODULE_SIG_PROTECT_LIST':'"protected_module_names_list"',
+            'CONFIG_SHADOW_CALL_STACK':'y','CONFIG_ANDROID_KABI_RESERVE':'y',
+            'CONFIG_SYSVIPC':'n','CONFIG_CFG80211':'n','CONFIG_MAC80211':'n',
+            'CONFIG_RUST':'y','CONFIG_RUSTC_VERSION':'108200','CONFIG_CLANG_VERSION':'190001',
+            'CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE':'y','CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX':'1024'
+          }
+          config={}
+          for line in Path('report/built.config').read_text().splitlines():
+              if line.startswith('CONFIG_') and '=' in line:
+                  key,value=line.split('=',1); config[key]=value
+              elif (m:=re.fullmatch(r'# (CONFIG_\w+) is not set',line)):
+                  config[m.group(1)]='n'
+          failures=[f'{k}: expected {v}, got {config.get(k,"missing")}' for k,v in expected.items() if config.get(k, "n" if v=="n" else "missing")!=v]
+          Path('report/config-check.txt').write_text('\n'.join(failures) if failures else 'Selected stock configuration checks passed. Full stock comparison still required.\n')
+          print(Path('report/config-check.txt').read_text())
+          if failures: raise SystemExit(1)
+          PY
+          strings dist/Image | awk '/^Linux version / && !found {print; found=1}' > report/kernel-version.txt
+          test -s report/kernel-version.txt
+          cat report/kernel-version.txt
+          grep -E '6\.12\.69-android16-6-.*-4k' report/kernel-version.txt
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          def config(path):
+              out={}
+              for l in Path(path).read_text().splitlines():
+                  if re.match(r'^CONFIG_\w+=',l):
+                      k,v=l.split('=',1);out[k]=v
+                  elif m:=re.fullmatch(r'# (CONFIG_\w+) is not set',l):
+                      out[m.group(1)]='n'
+              return out
+          original=config('baseline-reference/report/built.config')
+          new=config('report/built.config')
+          assert new.get('CONFIG_KSU')=='y','Root driver is not built in'
+          mismatches=[f'{k}: {original[k]} -> {new.get(k,"MISSING")}' for k in original if original[k]!=new.get(k)]
+          additions=[f'{k}={v}' for k,v in new.items() if k not in original]
+          Path('report/full-config-diff.txt').write_text('\n'.join(mismatches+additions)+'\n')
+          if mismatches: raise SystemExit('Existing stock settings changed: '+str(mismatches))
+          def crc(path):
+              result={}
+              for b in re.findall(r'^elf_symbol \{\n(.*?)^\}',Path(path).read_text(),re.M|re.S):
+                  name=re.search(r'^  name: "([^"]+)"',b,re.M)
+                  value=re.search(r'^  crc: (0x[0-9a-fA-F]+)',b,re.M)
+                  if name and value: result[name.group(1)]=value.group(1)
+              return result
+          old=crc('baseline-reference/dist/abi.stg')
+          current=crc('dist/abi.stg')
+          fail=[f'{k}: {v} -> {current.get(k,"MISSING")}' for k,v in old.items() if current.get(k)!=v]
+          Path('report/abi-crc-diff.txt').write_text(f'Baseline: {len(old)}; candidate: {len(current)}; changed or missing: {len(fail)}\n'+'\n'.join(fail))
+          print(Path('report/abi-crc-diff.txt').read_text())
+          if fail: raise SystemExit(1)
+          PY
+          sha256sum dist/Image dist/abi.stg > report/SHA256SUMS
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: songyuan-root-candidate-report
+          path: report/
+          if-no-files-found: error
+      - name: Upload baseline candidate (not flash-validated)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: songyuan-root-candidate-unvalidated
+          path: |
+            dist/Image
+            dist/abi.stg
+            dist/Module.symvers
+            report/
+ common/drivers/kernelsu/Kconfig
+      - name: Build GKI with pinned upstream root driver
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/ack"
+          df -h
+          tools/bazel run --jobs=4 //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist" 2>&1 | tee "$GITHUB_WORKSPACE/report/build.log"
+          test -s "$GITHUB_WORKSPACE/dist/Image"
+      - name: Generate ABI representation separately
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/ack"
+          tools/bazel run --jobs=4 //common:kernel_aarch64_abi_dist -- --destdir="$GITHUB_WORKSPACE/abi-dist" 2>&1 | tee "$GITHUB_WORKSPACE/report/abi-build.log"
+          test -s "$GITHUB_WORKSPACE/abi-dist/abi.stg"
+          cp "$GITHUB_WORKSPACE/abi-dist/abi.stg" "$GITHUB_WORKSPACE/dist/abi.stg"
+      - name: Check resulting kernel configuration
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          test -s dist/Image
+          test -s dist/abi.stg
+          ack/common/scripts/extract-ikconfig dist/Image > report/built.config
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          expected={
+            'CONFIG_ARM64_4K_PAGES':'y','CONFIG_KASAN':'y','CONFIG_KASAN_HW_TAGS':'y',
+            'CONFIG_KASAN_VMALLOC':'y','CONFIG_LTO_NONE':'y','CONFIG_CFI_CLANG':'y',
+            'CONFIG_CFI_ICALL_NORMALIZE_INTEGERS':'y','CONFIG_MODVERSIONS':'y',
+            'CONFIG_ASM_MODVERSIONS':'y','CONFIG_TRIM_UNUSED_KSYMS':'y',
+            'CONFIG_MODULE_SIG':'y','CONFIG_MODULE_SIG_PROTECT':'y',
+            'CONFIG_MODULE_SIG_PROTECT_LIST':'"protected_module_names_list"',
+            'CONFIG_SHADOW_CALL_STACK':'y','CONFIG_ANDROID_KABI_RESERVE':'y',
+            'CONFIG_SYSVIPC':'n','CONFIG_CFG80211':'n','CONFIG_MAC80211':'n',
+            'CONFIG_RUST':'y','CONFIG_RUSTC_VERSION':'108200','CONFIG_CLANG_VERSION':'190001',
+            'CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE':'y','CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX':'1024'
+          }
+          config={}
+          for line in Path('report/built.config').read_text().splitlines():
+              if line.startswith('CONFIG_') and '=' in line:
+                  key,value=line.split('=',1); config[key]=value
+              elif (m:=re.fullmatch(r'# (CONFIG_\w+) is not set',line)):
+                  config[m.group(1)]='n'
+          failures=[f'{k}: expected {v}, got {config.get(k,"missing")}' for k,v in expected.items() if config.get(k, "n" if v=="n" else "missing")!=v]
+          Path('report/config-check.txt').write_text('\n'.join(failures) if failures else 'Selected stock configuration checks passed. Full stock comparison still required.\n')
+          print(Path('report/config-check.txt').read_text())
+          if failures: raise SystemExit(1)
+          PY
+          strings dist/Image | awk '/^Linux version / && !found {print; found=1}' > report/kernel-version.txt
+          test -s report/kernel-version.txt
+          cat report/kernel-version.txt
+          grep -E '6\.12\.69-android16-6-.*-4k' report/kernel-version.txt
+          sha256sum dist/Image dist/abi.stg > report/SHA256SUMS
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: songyuan-baseline-report
+          path: report/
+          if-no-files-found: error
+      - name: Upload baseline candidate (not flash-validated)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: songyuan-stock-baseline-unvalidated
+          path: |
+            dist/Image
+            dist/abi.stg
+            dist/Module.symvers
+            report/
