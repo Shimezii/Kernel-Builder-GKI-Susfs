@@ -88,7 +88,8 @@ jobs:
           p.write_text(t[:i]+'source "drivers/kernelsu/Kconfig"\n'+t[i:])
           PY
           git -C common diff -- drivers/Makefile drivers/Kconfig > "$GITHUB_WORKSPACE/report/ksu-integration.patch"
-          grep -q '^config KSU
+          grep -qx 'config KSU' common/drivers/kernelsu/Kconfig
+      - name: Build GKI with pinned upstream root driver
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/ack"
@@ -186,76 +187,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: songyuan-root-candidate-unvalidated
-          path: |
-            dist/Image
-            dist/abi.stg
-            dist/Module.symvers
-            report/
- common/drivers/kernelsu/Kconfig
-      - name: Build GKI with pinned upstream root driver
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE/ack"
-          df -h
-          tools/bazel run --jobs=4 //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist" 2>&1 | tee "$GITHUB_WORKSPACE/report/build.log"
-          test -s "$GITHUB_WORKSPACE/dist/Image"
-      - name: Generate ABI representation separately
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE/ack"
-          tools/bazel run --jobs=4 //common:kernel_aarch64_abi_dist -- --destdir="$GITHUB_WORKSPACE/abi-dist" 2>&1 | tee "$GITHUB_WORKSPACE/report/abi-build.log"
-          test -s "$GITHUB_WORKSPACE/abi-dist/abi.stg"
-          cp "$GITHUB_WORKSPACE/abi-dist/abi.stg" "$GITHUB_WORKSPACE/dist/abi.stg"
-      - name: Check resulting kernel configuration
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-          test -s dist/Image
-          test -s dist/abi.stg
-          ack/common/scripts/extract-ikconfig dist/Image > report/built.config
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-          expected={
-            'CONFIG_ARM64_4K_PAGES':'y','CONFIG_KASAN':'y','CONFIG_KASAN_HW_TAGS':'y',
-            'CONFIG_KASAN_VMALLOC':'y','CONFIG_LTO_NONE':'y','CONFIG_CFI_CLANG':'y',
-            'CONFIG_CFI_ICALL_NORMALIZE_INTEGERS':'y','CONFIG_MODVERSIONS':'y',
-            'CONFIG_ASM_MODVERSIONS':'y','CONFIG_TRIM_UNUSED_KSYMS':'y',
-            'CONFIG_MODULE_SIG':'y','CONFIG_MODULE_SIG_PROTECT':'y',
-            'CONFIG_MODULE_SIG_PROTECT_LIST':'"protected_module_names_list"',
-            'CONFIG_SHADOW_CALL_STACK':'y','CONFIG_ANDROID_KABI_RESERVE':'y',
-            'CONFIG_SYSVIPC':'n','CONFIG_CFG80211':'n','CONFIG_MAC80211':'n',
-            'CONFIG_RUST':'y','CONFIG_RUSTC_VERSION':'108200','CONFIG_CLANG_VERSION':'190001',
-            'CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE':'y','CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX':'1024'
-          }
-          config={}
-          for line in Path('report/built.config').read_text().splitlines():
-              if line.startswith('CONFIG_') and '=' in line:
-                  key,value=line.split('=',1); config[key]=value
-              elif (m:=re.fullmatch(r'# (CONFIG_\w+) is not set',line)):
-                  config[m.group(1)]='n'
-          failures=[f'{k}: expected {v}, got {config.get(k,"missing")}' for k,v in expected.items() if config.get(k, "n" if v=="n" else "missing")!=v]
-          Path('report/config-check.txt').write_text('\n'.join(failures) if failures else 'Selected stock configuration checks passed. Full stock comparison still required.\n')
-          print(Path('report/config-check.txt').read_text())
-          if failures: raise SystemExit(1)
-          PY
-          strings dist/Image | awk '/^Linux version / && !found {print; found=1}' > report/kernel-version.txt
-          test -s report/kernel-version.txt
-          cat report/kernel-version.txt
-          grep -E '6\.12\.69-android16-6-.*-4k' report/kernel-version.txt
-          sha256sum dist/Image dist/abi.stg > report/SHA256SUMS
-      - name: Upload diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: songyuan-baseline-report
-          path: report/
-          if-no-files-found: error
-      - name: Upload baseline candidate (not flash-validated)
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: songyuan-stock-baseline-unvalidated
           path: |
             dist/Image
             dist/abi.stg
